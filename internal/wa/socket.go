@@ -9,7 +9,9 @@ import (
 
 	"go.mau.fi/whatsmeow"
 	waBinary "go.mau.fi/whatsmeow/binary"
+	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
+	"google.golang.org/protobuf/proto"
 )
 
 type Socket struct {
@@ -117,6 +119,23 @@ func (s *Socket) AssertSessions(ctx context.Context, jids []types.JID, force boo
 	}
 	_ = di.FetchPreKeysNoError(ctx, missing)
 	return nil
+}
+
+// NudgeSession manda "." pro peer e revoga na sequência — ver doc do método
+// na interface VoipSocket (core/voipsocket.go) pro porquê. Melhor esforço:
+// erro no revoke não desfaz o reparo de sessão (o X3DH já foi entregue no
+// envio), só loga via o erro de retorno pra quem chamar decidir.
+func (s *Socket) NudgeSession(ctx context.Context, jid types.JID) error {
+	if s.cli == nil || s.cli.Store == nil || s.cli.Store.ID == nil {
+		return nil
+	}
+	resp, err := s.cli.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(".")})
+	if err != nil {
+		return err
+	}
+	sender := s.cli.Store.ID.ToNonAD()
+	_, err = s.cli.SendMessage(ctx, jid, s.cli.BuildRevoke(jid, sender, resp.ID))
+	return err
 }
 
 func (s *Socket) dropSignalUser(ctx context.Context, user string) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"time"
 	callvideo "wacalls/internal/voip/call/video"
 	"wacalls/internal/voip/core"
 	"wacalls/internal/voip/media"
@@ -66,6 +67,29 @@ type CallManager struct {
 	// decifrar a call key (sessão Signal dessincronizada com o peer) — ver
 	// HandleCallOffer. peerJid vem como string (jid completo).
 	OnDecryptFail func(peerJid string, errMsg string)
+
+	// nudgeMu/lastNudgeAt: cooldown do NudgeSession (ver HandleCallOffer) por
+	// peer — sem isso, um peer que tenta ligar várias vezes seguidas com a
+	// sessão quebrada dispararia uma mensagem-e-revoga a cada tentativa,
+	// parecendo spam pro WhatsApp (risco de limitação da conta).
+	nudgeMu     sync.Mutex
+	lastNudgeAt map[string]time.Time
+}
+
+const nudgeCooldown = 10 * time.Minute
+
+// shouldNudge diz se já faz tempo o bastante desde o último NudgeSession
+// pra esse peer (ver campo lastNudgeAt). Marca a tentativa na hora (não só
+// em caso de sucesso) pra um peer discando em loop rápido não re-disparar
+// a cada chamada enquanto o cooldown não passar.
+func (m *CallManager) shouldNudge(peerJid string) bool {
+	m.nudgeMu.Lock()
+	defer m.nudgeMu.Unlock()
+	if last, ok := m.lastNudgeAt[peerJid]; ok && time.Since(last) < nudgeCooldown {
+		return false
+	}
+	m.lastNudgeAt[peerJid] = time.Now()
+	return true
 }
 
 func NewCallManager(sock core.VoipSocket, log *slog.Logger) *CallManager {
@@ -76,6 +100,7 @@ func NewCallManager(sock core.VoipSocket, log *slog.Logger) *CallManager {
 		sock:        sock,
 		log:         log,
 		debeEnabled: true,
+		lastNudgeAt: make(map[string]time.Time),
 	}
 	relay := transport.NewSctpRelayManager(log)
 	relay.SetOnConnected(func(ip string, port int) { m.onRelayConnected() })

@@ -34,6 +34,7 @@ func (f *fakeSock) GetUSyncDevices(context.Context, []types.JID) ([]types.JID, e
 	return nil, nil
 }
 func (f *fakeSock) AssertSessions(context.Context, []types.JID, bool) error { return nil }
+func (f *fakeSock) NudgeSession(context.Context, types.JID) error            { return nil }
 func (f *fakeSock) CreateParticipantNodes(context.Context, []types.JID, []byte, waBinary.Attrs) ([]waBinary.Node, bool, error) {
 	return nil, false, nil
 }

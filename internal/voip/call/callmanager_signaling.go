@@ -39,23 +39,25 @@ func (m *CallManager) HandleCallOffer(ctx context.Context, node *waBinary.Node, 
 		if assertErr := m.sock.AssertSessions(ctx, []types.JID{peerJid}, true); assertErr != nil {
 			m.log.Error("offer decrypt: assert sessions (resync) failed", "err", assertErr)
 		} else {
-			m.log.Info("offer decrypt: sessão resincronizada com o peer — próxima ligação dele deve decifrar", "peer", peerJid.String())
+			m.log.Info("offer decrypt: sessão resincronizada do nosso lado", "peer", peerJid.String())
 		}
-		// Teste de laboratório (26/11, número de teste, não liberado geral
-		// ainda): AssertSessions acima só arruma o lado de SAIR (nós→peer).
-		// O problema real é o lado de ENTRAR (peer→nós) — é esse retry-receipt
-		// que pede pro peer remontar a sessão dele e reenviar sozinho, sem
-		// QR nem mensagem manual. Protocolo não comprovado pra <call>; só
-		// dispara aqui, observando o resultado antes de promover pra todo
-		// mundo (ver README-HEXAVOX-PATCH.md).
-		if stanzaID := wanode.AttrString(node.Attrs, "id"); stanzaID != "" {
-			if retryErr := m.sock.SendCallKeyRetryReceipt(ctx, peerJid, stanzaID); retryErr != nil {
-				m.log.Error("offer decrypt: retry-receipt de chamada falhou", "err", retryErr)
-			} else {
-				m.log.Info("offer decrypt: retry-receipt de chamada mandado — aguardando se o peer reenvia sozinho", "peer", peerJid.String(), "stanza_id", stanzaID)
-			}
+		// Achado ao vivo 2026-12-10 (Alpha Piscinas): o mesmo peer tentou
+		// ligar 6x em 17min, e as 6 falharam com o mesmo erro — prova que o
+		// AssertSessions sozinho acima NUNCA resolve. Ele só PREPARA a
+		// sessão nova aqui (apaga a velha, marca prekeys a buscar); o
+		// handshake X3DH só chega no aparelho do peer dentro do primeiro
+		// envio cifrado de verdade com a sessão nova. Sem mandar nada, o
+		// peer nunca aprende da sessão nova e continua cifrando com a velha
+		// pra sempre. NudgeSession manda e revoga uma mensagem mínima só
+		// pra forçar essa entrega (ver core/voipsocket.go). Testado antes
+		// SendCallKeyRetryReceipt (retry-receipt nível protocolo pra <call>)
+		// — sem efeito comprovado, removido.
+		if !m.shouldNudge(peerJid.String()) {
+			m.log.Info("offer decrypt: nudge em cooldown — já tentado recente pra esse peer", "peer", peerJid.String())
+		} else if nudgeErr := m.sock.NudgeSession(ctx, peerJid); nudgeErr != nil {
+			m.log.Error("offer decrypt: nudge de sessão falhou", "err", nudgeErr, "peer", peerJid.String())
 		} else {
-			m.log.Warn("offer decrypt: sem id na stanza <call> — não dá pra mandar retry-receipt")
+			m.log.Info("offer decrypt: nudge mandado — próxima ligação/mensagem dele deve decifrar", "peer", peerJid.String())
 		}
 	}
 	// O offer de ENTRADA traz o <relay> no formato te2 (igual ao ack da saída).
