@@ -166,22 +166,41 @@ func (s *server) handleSendAudio(w http.ResponseWriter, r *http.Request) {
 		PTT                       bool
 	}
 	_ = json.NewDecoder(r.Body).Decode(&b)
-	up, ok := s.uploadMedia(sess, w, r, b.Base64, b.URL, whatsmeow.MediaAudio)
-	if !ok {
+	data, err := fetchMedia(b.Base64, b.URL)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	// PTT sem Seconds/Waveform chega no destino mas o WhatsApp não consegue mais
+	// abrir ("não está mais disponível, peça para reenviar") — mesmos campos que
+	// sendChatwootFile (chatwoot.go) já calcula via transcodeVoice pro fluxo do
+	// Chatwoot, mas que faltavam aqui no envio via Bitrix/API.
+	ogg, seconds, waveform, terr := transcodeVoice(data)
+	if terr != nil {
+		ogg = data
+	}
+	up, err := sess.client.Upload(r.Context(), ogg, whatsmeow.MediaAudio)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	mime := b.Mimetype
 	if mime == "" {
 		mime = "audio/ogg; codecs=opus"
 	}
-	s.send(sess, w, r, b.To, &waE2E.Message{AudioMessage: &waE2E.AudioMessage{
+	am := &waE2E.AudioMessage{
 		Mimetype: proto.String(mime), PTT: proto.Bool(b.PTT),
 		URL: &up.URL, DirectPath: &up.DirectPath, MediaKey: up.MediaKey,
 		FileEncSHA256: up.FileEncSHA256, FileSHA256: up.FileSHA256, FileLength: proto.Uint64(up.FileLength),
 		// Sem isto o WhatsApp recebe o áudio mas o destino não consegue baixar/abrir
 		// ("Couldn't download") — mesmo bug que já existia pra vídeo sem sidecar.
 		StreamingSidecar: up.StreamingSidecar,
-	}})
+	}
+	if terr == nil {
+		am.Seconds = proto.Uint32(seconds)
+		am.Waveform = waveform
+	}
+	s.send(sess, w, r, b.To, &waE2E.Message{AudioMessage: am})
 }
 
 func (s *server) handleSendVideo(w http.ResponseWriter, r *http.Request) {
