@@ -53,6 +53,9 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
+	deviceName, deviceBrowser := configureDeviceIdentity()
+	log.Info("device identity", "name", deviceName, "browser", deviceBrowser)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

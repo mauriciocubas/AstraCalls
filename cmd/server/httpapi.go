@@ -11,7 +11,6 @@ import (
 	"wacalls/internal/voip/media"
 
 	"go.mau.fi/whatsmeow"
-	"go.mau.fi/whatsmeow/types"
 )
 
 func (s *server) routes() http.Handler {
@@ -576,7 +575,13 @@ func (s *server) doStartCall(sess *Session, w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "max concurrent calls"})
 		return
 	}
-	peer := types.NewJID(normalizePhone(body.Phone), types.DefaultUserServer)
+	// JID completo (…@lid). normalizePhone+@s.whatsapp.net faz o WhatsApp
+	// aceitar o offer e não tocar no aparelho.
+	peer, err := resolveRecipient(body.Phone)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 
 	callID, err := sess.startOutgoing(r.Context(), peer, body.Video, body.Record)
 	if err != nil {
@@ -615,7 +620,11 @@ func (s *server) doFakeCall(sess *Session, w http.ResponseWriter, r *http.Reques
 	if dur > 30*time.Second {
 		dur = 30 * time.Second
 	}
-	peer := types.NewJID(normalizePhone(body.Phone), types.DefaultUserServer)
+	peer, err := resolveRecipient(body.Phone)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	callID, err := sess.fakeCall(r.Context(), peer, body.Video, dur)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
