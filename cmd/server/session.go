@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"sync"
@@ -49,6 +51,12 @@ type Session struct {
 	// downAlerted evita repetir o aviso de "sessão desconectada" no Chatwoot
 	// enquanto ela segue caída; volta a false ao reconectar (events.Connected).
 	downAlerted bool
+	// downSince marca quando a conexão caiu pela última vez (events.Disconnected
+	// ou constatado pelo healthcheck periódico); zero quando conectada. Usado pra
+	// só alertar quedas "sem events.Connected/LoggedOut/etc de volta" depois de
+	// um tempo mínimo (ver checkHealth), evitando barulho em blips passageiros
+	// que o autoReconnect do whatsmeow já resolve sozinho em segundos.
+	downSince time.Time
 
 	// sentIDs guarda os IDs de mensagens que ESTE cliente enviou, com a origem
 	// (API ou agente do Chatwoot), para decidir o que fazer quando voltarem como
@@ -187,6 +195,13 @@ func (s *Session) reconnect() {
 }
 
 func newSession(mgr *SessionManager, id, name string, client *whatsmeow.Client) *Session {
+	// Sem isto, uma falha (mesmo transitória/de rede) no Connect() inicial —
+	// o que acontece no boot, em Restore() — não dispara autoReconnect: o
+	// whatsmeow só retoma sozinho depois de UMA conexão bem-sucedida cair.
+	// Foi exatamente essa lacuna que deixou uma sessão morta por mais de um
+	// mês (silenciosa, sem log de retry nem alerta) até o WhatsApp avisar o
+	// dono do aparelho que ia desvincular por inatividade.
+	client.InitialAutoReconnect = true
 	s := &Session{
 		id:     id,
 		name:   name,
@@ -383,6 +398,7 @@ func (s *Session) handleEvent(rawEvt any) {
 		// reconectou: rearma o aviso de queda para a próxima desconexão real.
 		s.mu.Lock()
 		s.downAlerted = false
+		s.downSince = time.Time{}
 		s.mu.Unlock()
 		// always_online: mantém a presença sempre disponível (reenvia a cada reconexão).
 		if s.getChatwoot().AlwaysOnline {
@@ -401,6 +417,21 @@ func (s *Session) handleEvent(rawEvt any) {
 	case *events.ClientOutdated:
 		go s.notifyDisconnected("recusada pelo WhatsApp: cliente desatualizado",
 			"É necessário atualizar o AstraCalls. Avise o suporte técnico.")
+	case *events.ConnectFailure:
+		// Motivo de falha não mapeado pro whatsmeow (ver handleConnectFailure):
+		// ele mesmo desarma o autoReconnect nesse caso (cli.expectDisconnect()),
+		// então sem este alerta a sessão fica muda e caída pra sempre.
+		go s.notifyDisconnected("recusada pelo WhatsApp ("+evt.Reason.String()+")",
+			"Reconecte pelo painel do AstraCalls; se persistir, avise o suporte técnico.")
+	case *events.CATRefreshError:
+		go s.notifyDisconnected("falha ao renovar credencial (CAT) com o WhatsApp",
+			"Reconecte pelo painel do AstraCalls; se persistir, avise o suporte técnico.")
+	case *events.Disconnected:
+		// Queda "normal": o whatsmeow já reconecta sozinho em segundos na
+		// grande maioria dos casos. Só marca o início da queda — o
+		// healthcheck periódico (checkHealth) é quem decide se virou
+		// problema de verdade e alerta, evitando barulho em blips passageiros.
+		s.markDown()
 	case *events.Message:
 		switch {
 		case evt.Message.GetPollUpdateMessage() != nil:
@@ -621,6 +652,58 @@ func (s *Session) notifyDisconnected(reason, action string) {
 	text := "⚠️ *AstraCalls — WhatsApp desconectado*\n" +
 		"A sessão *" + s.name + "* foi " + reason + ".\n" + action
 	s.chatwootAlert(text)
+}
+
+// markDown registra o instante em que a sessão caiu, se ainda não estava
+// marcada (não sobrescreve uma queda já em andamento). Idempotente: chamar de
+// novo enquanto já está caída não "reinicia o relógio" do healthcheck.
+func (s *Session) markDown() {
+	s.mu.Lock()
+	if s.downSince.IsZero() {
+		s.downSince = time.Now()
+	}
+	s.mu.Unlock()
+}
+
+// checkHealth é chamado periodicamente pelo SessionManager (startHealthChecker)
+// pra cada sessão pareada. Cobre o que os events.* específicos não cobrem: uma
+// sessão que ficou caída por tempo demais sem emitir LoggedOut/StreamReplaced/
+// ConnectFailure/etc — seja porque o autoReconnect do whatsmeow travou por
+// algum motivo não previsto, seja porque o Connect() inicial (Restore() no
+// boot) falhou antes da correção de InitialAutoReconnect já ter rodado uma vez.
+// Também dá um empurrão manual (Connect()) pra tentar destravar sozinho.
+func (s *Session) checkHealth(downThreshold time.Duration) {
+	if s.client.Store.ID == nil {
+		return // não pareada (aguardando QR): nada a monitorar aqui
+	}
+	if s.client.IsConnected() {
+		s.mu.Lock()
+		s.downSince = time.Time{}
+		s.mu.Unlock()
+		return
+	}
+	s.markDown()
+	s.mu.Lock()
+	since := s.downSince
+	alerted := s.downAlerted
+	s.mu.Unlock()
+	if since.IsZero() || time.Since(since) < downThreshold {
+		return
+	}
+	if !alerted {
+		mins := int(time.Since(since).Minutes())
+		go s.notifyDisconnected(
+			fmt.Sprintf("sem conexão com o WhatsApp há mais de %d min (autoReconnect não voltou sozinho)", mins),
+			"O AstraCalls vai tentar reconectar automaticamente; se não voltar, reconecte pelo painel.",
+		)
+	}
+	// Empurrão: se o autoReconnect do whatsmeow tiver parado por algum motivo
+	// (ex.: AutoReconnectHook, erro não coberto por isRetryableConnectError),
+	// uma nova tentativa de Connect() é inofensiva — ErrAlreadyConnected se já
+	// houver reconectado, ou uma nova tentativa de dial se ainda estiver morta.
+	if err := s.client.Connect(); err != nil && !errors.Is(err, whatsmeow.ErrAlreadyConnected) {
+		s.log.Warn("checkHealth: tentativa de reconexão falhou", "err", err)
+	}
 }
 
 func (s *Session) info() SessionInfo {

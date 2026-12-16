@@ -41,7 +41,46 @@ func newSessionManager(ctx context.Context, db *dbProvider, broker *Broker, stor
 		sessions: map[string]*Session{},
 	}
 	m.startOrphanSweeper()
+	m.startHealthChecker()
 	return m
+}
+
+// startHealthChecker cobre o buraco que deixou uma sessão caída (e muda, sem
+// nenhum alerta) por mais de um mês: um Connect() inicial que falhasse sem
+// ser um erro "retryable" (ou, antes da correção de InitialAutoReconnect em
+// newSession, mesmo um erro de rede comum) nunca reagia nem avisava ninguém.
+// A cada tick, cada sessão pareada é checada (client.IsConnected()); se
+// seguir caída por mais que healthDownThreshold, Session.checkHealth dispara
+// o alerta (webhook + Chatwoot) e tenta reconectar.
+func (m *SessionManager) startHealthChecker() {
+	const (
+		healthCheckInterval = 2 * time.Minute
+		healthDownThreshold = 5 * time.Minute
+	)
+	go func() {
+		t := time.NewTicker(healthCheckInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-m.appCtx.Done():
+				return
+			case <-t.C:
+				m.checkSessionsHealth(healthDownThreshold)
+			}
+		}
+	}()
+}
+
+func (m *SessionManager) checkSessionsHealth(downThreshold time.Duration) {
+	m.mu.RLock()
+	sessions := make([]*Session, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.RUnlock()
+	for _, s := range sessions {
+		s.checkHealth(downThreshold)
+	}
 }
 
 // startOrphanSweeper evita "max concurrent calls" por ligações SIP que morreram
